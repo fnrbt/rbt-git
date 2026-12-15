@@ -367,26 +367,29 @@ module Remote =
                                     match Repository.initBare quarantinePath with
                                     | Error error -> Error error
                                     | Ok quarantine ->
-                                        use input = new MemoryStream(packBytes)
-                                        use counting = new PackData.CountingStream(input)
-                                        match PackWriter.unpackPackStreamInto repo quarantine counting with
-                                        | Error error -> Error error
-                                        | Ok written ->
-                                            match Fsck.verifyReachableOverlay repo quarantine remoteRefs written with
+                                        try
+                                            use input = new MemoryStream(packBytes)
+                                            use counting = new PackData.CountingStream(input)
+                                            match PackWriter.unpackPackStreamInto repo quarantine counting with
                                             | Error error -> Error error
-                                            | Ok report when not report.IsValid ->
-                                                Error "Fetched refs have incomplete or invalid object connectivity"
-                                            | Ok _ ->
-                                                let incoming = HashSet<GitHash>(written, StringComparer.Ordinal)
-                                                let readRaw hash =
-                                                    ReadObjects.readRawObject (if incoming.Contains hash then quarantine else repo) hash
-                                                if invalidBranchTarget readRaw remoteRefs then
-                                                    Error "Fetched branch does not target a commit"
-                                                else
-                                                    match PackWriter.promoteLooseObjects quarantine repo written with
-                                                    | Error error -> Error error
-                                                    | Ok () ->
-                                                        finish true remoteRefs headSymref pruneAppliesTo localRefs written.Length (int64 packBytes.Length)
+                                            | Ok written ->
+                                                match Fsck.verifyReachableOverlay repo quarantine remoteRefs written with
+                                                | Error error -> Error error
+                                                | Ok report when not report.IsValid ->
+                                                    Error "Fetched refs have incomplete or invalid object connectivity"
+                                                | Ok _ ->
+                                                    let incoming = HashSet<GitHash>(written, StringComparer.Ordinal)
+                                                    let readRaw hash =
+                                                        ReadObjects.readRawObject (if incoming.Contains hash then quarantine else repo) hash
+                                                    if invalidBranchTarget readRaw remoteRefs then
+                                                        Error "Fetched branch does not target a commit"
+                                                    else
+                                                        match PackWriter.promoteLooseObjects quarantine repo written with
+                                                        | Error error -> Error error
+                                                        | Ok () ->
+                                                            finish true remoteRefs headSymref pruneAppliesTo localRefs written.Length (int64 packBytes.Length)
+                                        finally
+                                            PackStore.evictRepo quarantine
                                 finally
                                     try
                                         if Directory.Exists quarantinePath then Directory.Delete(quarantinePath, true)

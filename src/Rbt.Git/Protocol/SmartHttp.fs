@@ -385,104 +385,107 @@ module SmartHttp =
                     match Repository.initBare quarantinePath with
                     | Error error -> unpackStatus <- error
                     | Ok quarantine ->
-                        let mutable introduced: GitHash[] = [||]
-                        if commands |> Seq.exists (fun (_, newSha, _) -> newSha <> zeroId) then
-                            use counting = new PackData.CountingStream(buf)
-                            match PackWriter.unpackPackStreamInto repo quarantine counting with
-                            | Error error -> unpackStatus <- error
-                            | Ok written -> introduced <- written
+                        try
+                            let mutable introduced: GitHash[] = [||]
+                            if commands |> Seq.exists (fun (_, newSha, _) -> newSha <> zeroId) then
+                                use counting = new PackData.CountingStream(buf)
+                                match PackWriter.unpackPackStreamInto repo quarantine counting with
+                                | Error error -> unpackStatus <- error
+                                | Ok written -> introduced <- written
 
-                        let introducedSet = System.Collections.Generic.HashSet<GitHash>(introduced, StringComparer.Ordinal)
-                        // The ancestry walk can cover a long history; one pack
-                        // session per repository instead of one per object read.
-                        use repoSession = new PackStore.ReadSession(repo)
-                        use quarantineSession = new PackStore.ReadSession(quarantine)
-                        let readObject hash =
-                            if introducedSet.Contains hash then ReadObjects.readObjectWith quarantineSession quarantine hash
-                            else ReadObjects.readObjectWith repoSession repo hash
+                            let introducedSet = System.Collections.Generic.HashSet<GitHash>(introduced, StringComparer.Ordinal)
+                            // The ancestry walk can cover a long history; one pack
+                            // session per repository instead of one per object read.
+                            use repoSession = new PackStore.ReadSession(repo)
+                            use quarantineSession = new PackStore.ReadSession(quarantine)
+                            let readObject hash =
+                                if introducedSet.Contains hash then ReadObjects.readObjectWith quarantineSession quarantine hash
+                                else ReadObjects.readObjectWith repoSession repo hash
 
-                        let isAncestor oldSha newSha =
-                            let seen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
-                            let pending = System.Collections.Generic.Stack<string>()
-                            pending.Push newSha
-                            let mutable found = false
-                            while pending.Count > 0 && not found do
-                                let hash = pending.Pop()
-                                if hash = oldSha then found <- true
-                                elif seen.Add hash then
-                                    match readObject hash with
-                                    | Ok (GitObject.Commit commit) ->
-                                        for parent in commit.Parents do pending.Push parent
-                                    | _ -> ()
-                            found
+                            let isAncestor oldSha newSha =
+                                let seen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+                                let pending = System.Collections.Generic.Stack<string>()
+                                pending.Push newSha
+                                let mutable found = false
+                                while pending.Count > 0 && not found do
+                                    let hash = pending.Pop()
+                                    if hash = oldSha then found <- true
+                                    elif seen.Add hash then
+                                        match readObject hash with
+                                        | Ok (GitObject.Commit commit) ->
+                                            for parent in commit.Parents do pending.Push parent
+                                        | _ -> ()
+                                found
 
-                        for oldSha, newSha, refName in commands do
-                            let current =
-                                match refsBefore with
-                                | Ok refs -> Map.tryFind refName refs.Refs |> Option.defaultValue zeroId
-                                | Error _ -> zeroId
-                            let status =
-                                if unpackStatus <> "ok" then "ng unpacker error"
-                                elif current <> oldSha then "ng fetch first"
-                                elif newSha = zeroId then
-                                    if List.contains refName options.ProtectedRefs then "ng protected ref" else "ok"
-                                else
-                                    match readObject newSha with
-                                    | Error _ -> "ng missing object"
-                                    | Ok objectValue when
-                                        (refName.StartsWith("refs/heads/", StringComparison.Ordinal) ||
-                                         refName.StartsWith("refs/remotes/", StringComparison.Ordinal)) &&
-                                        (match objectValue with GitObject.Commit _ -> false | _ -> true) ->
-                                        "ng branch must target commit"
-                                    | Ok _ ->
-                                        let isFastForward = oldSha = zeroId || isAncestor oldSha newSha
-                                        if not isFastForward &&
-                                           (not options.AllowNonFastForward ||
-                                            (List.contains refName options.ProtectedRefs && not options.AllowProtectedRefRewrite)) then
-                                            "ng non-fast-forward"
-                                        else "ok"
-                            results.Add(refName, status)
+                            for oldSha, newSha, refName in commands do
+                                let current =
+                                    match refsBefore with
+                                    | Ok refs -> Map.tryFind refName refs.Refs |> Option.defaultValue zeroId
+                                    | Error _ -> zeroId
+                                let status =
+                                    if unpackStatus <> "ok" then "ng unpacker error"
+                                    elif current <> oldSha then "ng fetch first"
+                                    elif newSha = zeroId then
+                                        if List.contains refName options.ProtectedRefs then "ng protected ref" else "ok"
+                                    else
+                                        match readObject newSha with
+                                        | Error _ -> "ng missing object"
+                                        | Ok objectValue when
+                                            (refName.StartsWith("refs/heads/", StringComparison.Ordinal) ||
+                                             refName.StartsWith("refs/remotes/", StringComparison.Ordinal)) &&
+                                            (match objectValue with GitObject.Commit _ -> false | _ -> true) ->
+                                            "ng branch must target commit"
+                                        | Ok _ ->
+                                            let isFastForward = oldSha = zeroId || isAncestor oldSha newSha
+                                            if not isFastForward &&
+                                               (not options.AllowNonFastForward ||
+                                                (List.contains refName options.ProtectedRefs && not options.AllowProtectedRefRewrite)) then
+                                                "ng non-fast-forward"
+                                            else "ok"
+                                results.Add(refName, status)
 
-                        let acceptedTips =
-                            seq {
+                            let acceptedTips =
+                                seq {
+                                    for index in 0 .. commands.Count - 1 do
+                                        let _, hash, _ = commands.[index]
+                                        if hash <> zeroId && snd results.[index] = "ok" then yield hash
+                                }
+                                |> Seq.toArray
+                            if results |> Seq.exists (fun (_, status) -> status = "ok") then
+                                match Fsck.verifyIntroducedOverlay repo quarantine acceptedTips introduced with
+                                | Error error -> unpackStatus <- error
+                                | Ok report when not report.IsValid -> unpackStatus <- "introduced object validation failed"
+                                | Ok _ ->
+                                    if acceptedTips.Length > 0 then
+                                        match PackWriter.promoteLooseObjects quarantine repo introduced with
+                                        | Error error -> unpackStatus <- error
+                                        | Ok () -> ()
+                                if unpackStatus <> "ok" then
+                                    for index in 0 .. results.Count - 1 do
+                                        let name, status = results.[index]
+                                        if status = "ok" then results.[index] <- name, "ng repository integrity error"
+
+                            if unpackStatus = "ok" then
                                 for index in 0 .. commands.Count - 1 do
-                                    let _, hash, _ = commands.[index]
-                                    if hash <> zeroId && snd results.[index] = "ok" then yield hash
-                            }
-                            |> Seq.toArray
-                        if results |> Seq.exists (fun (_, status) -> status = "ok") then
-                            match Fsck.verifyIntroducedOverlay repo quarantine acceptedTips introduced with
-                            | Error error -> unpackStatus <- error
-                            | Ok report when not report.IsValid -> unpackStatus <- "introduced object validation failed"
-                            | Ok _ ->
-                                if acceptedTips.Length > 0 then
-                                    match PackWriter.promoteLooseObjects quarantine repo introduced with
-                                    | Error error -> unpackStatus <- error
-                                    | Ok () -> ()
-                            if unpackStatus <> "ok" then
-                                for index in 0 .. results.Count - 1 do
-                                    let name, status = results.[index]
-                                    if status = "ok" then results.[index] <- name, "ng repository integrity error"
+                                    let oldSha, newSha, refName = commands.[index]
+                                    let _, status = results.[index]
+                                    if status = "ok" then
+                                        let oldValue = if oldSha = zeroId then None else Some oldSha
+                                        let newValue = if newSha = zeroId then None else Some newSha
+                                        match References.compareAndSwap repo refName oldValue newValue with
+                                        | Ok () -> ()
+                                        | Error error -> results.[index] <- refName, "ng " + error
 
-                        if unpackStatus = "ok" then
-                            for index in 0 .. commands.Count - 1 do
-                                let oldSha, newSha, refName = commands.[index]
-                                let _, status = results.[index]
-                                if status = "ok" then
-                                    let oldValue = if oldSha = zeroId then None else Some oldSha
-                                    let newValue = if newSha = zeroId then None else Some newSha
-                                    match References.compareAndSwap repo refName oldValue newValue with
-                                    | Ok () -> ()
-                                    | Error error -> results.[index] <- refName, "ng " + error
-
-                        if unpackStatus = "ok" then
-                            match References.readHead repo, References.snapshot repo RefPolicy.Public with
-                            | Ok (Symbolic target), Ok refs when not (Map.containsKey target refs.Refs) ->
-                                let branches = refs.Refs |> Map.toList |> List.filter (fun (name, _) -> name.StartsWith("refs/heads/", StringComparison.Ordinal))
-                                match branches with
-                                | [ name, _ ] -> References.updateHead repo (Symbolic name) |> ignore
+                            if unpackStatus = "ok" then
+                                match References.readHead repo, References.snapshot repo RefPolicy.Public with
+                                | Ok (Symbolic target), Ok refs when not (Map.containsKey target refs.Refs) ->
+                                    let branches = refs.Refs |> Map.toList |> List.filter (fun (name, _) -> name.StartsWith("refs/heads/", StringComparison.Ordinal))
+                                    match branches with
+                                    | [ name, _ ] -> References.updateHead repo (Symbolic name) |> ignore
+                                    | _ -> ()
                                 | _ -> ()
-                            | _ -> ()
+                        finally
+                            PackStore.evictRepo quarantine
 
                 PktLine.writeStr output (sprintf "unpack %s\n" unpackStatus)
                 for refName, status in results do

@@ -24,6 +24,16 @@ module PackStore =
             | Error error -> failwithf "cannot read pack index %s: %s" idxPath error
             map)
 
+    /// Evict cached pack indexes belonging to a temporary repository (such as
+    /// push/fetch quarantine) before removing its directory from disk.
+    let evictRepo (repo: Repo) : unit =
+        let prefix =
+            Path.GetFullPath(repo.GitDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + string Path.DirectorySeparatorChar
+        for key in cache.Keys |> Seq.toArray do
+            if Path.GetFullPath(key).StartsWith(prefix, StringComparison.Ordinal) then
+                cache.TryRemove key |> ignore
+
 
     let private tryLoose (repo: Repo) (hash: GitHash) : (string * byte[]) option =
         let path = Repository.getLooseObjectPath repo hash

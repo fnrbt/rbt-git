@@ -147,3 +147,18 @@ let run () =
             use stream = new MemoryStream(truncated)
             rejects (fun () -> PackData.inflateFromStream stream content.Length |> ignore)
             rejects (fun () -> Compression.decompress truncated |> ignore)
+    let largePayload = Array.init 150000 (fun i -> byte ((i * 31) ^^^ (i >>> 5)))
+    let largeCompressed = Compression.compress largePayload
+    let largeBackToBack = Array.concat [ largeCompressed; Compression.compress [||]; Compression.compress (Encoding.UTF8.GetBytes "tail") ]
+    let inflatedLarge, inflatedLargeLen = PackData.inflateAt largeBackToBack 0 largePayload.Length
+    check (inflatedLarge = largePayload && inflatedLargeLen = largeCompressed.Length) "Multi-chunk inflateAt mismatch"
+    use countingLarge = new PackData.CountingStream(new MemoryStream(largeBackToBack))
+    check (PackData.inflateFromStream countingLarge largePayload.Length = largePayload) "Multi-chunk CountingStream inflate mismatch"
+    check (PackData.inflateFromStream countingLarge 0 = [||]) "Empty member after large CountingStream inflate mismatch"
+    check (PackData.inflateFromStream countingLarge 4 = Encoding.UTF8.GetBytes "tail") "Trailing member after large CountingStream inflate mismatch"
+    rejects (fun () -> PackData.inflateAt (Compression.compress [| 1uy |]) 0 0 |> ignore)
+    let corruptAdler = Array.copy largeCompressed
+    corruptAdler.[corruptAdler.Length - 1] <- corruptAdler.[corruptAdler.Length - 1] ^^^ 0x40uy
+    rejects (fun () -> PackData.inflateAt corruptAdler 0 largePayload.Length |> ignore)
+    use corruptStream = new MemoryStream(corruptAdler)
+    rejects (fun () -> PackData.inflateFromStream corruptStream largePayload.Length |> ignore)

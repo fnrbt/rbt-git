@@ -284,11 +284,368 @@ module PackWriter =
         with ex -> Error $"writePack failed: {ex.Message}"
 
     // ---- pack unpacking (receive) -----------------------------------------
-    type private PendingEntry =
-        | Whole of string * string
-        | OffsetDelta of int * string
-        | ReferenceDelta of GitHash * string
+    type private SmallPendingEntry =
+        | SmallWhole of string * byte[]
+        | SmallOffsetDelta of int * byte[]
+        | SmallReferenceDelta of GitHash * byte[]
 
+    type private PendingDelta = {
+        Offset: int
+        Crc: uint32
+        BaseOffset: int option
+        BaseHash: GitHash option
+        Delta: byte[] option
+    }
+
+    type private ObjectCache(maxBytes: int) =
+        let entries = Dictionary<GitHash, string * byte[] * LinkedListNode<GitHash>>(StringComparer.Ordinal)
+        let lru = LinkedList<GitHash>()
+        let mutable totalBytes = 0L
+
+        member _.TryGet(hash: GitHash) : (string * byte[]) option =
+            match entries.TryGetValue hash with
+            | true, (t, c, node) ->
+                lru.Remove node
+                lru.AddLast node
+                Some (t, c)
+            | false, _ -> None
+
+        member _.Add(hash: GitHash, t: string, content: byte[]) =
+            if content.Length <= 8 * 1024 * 1024 then
+                match entries.TryGetValue hash with
+                | true, (_, _, node) ->
+                    lru.Remove node
+                    lru.AddLast node
+                | false, _ ->
+                    while totalBytes + int64 content.Length > int64 maxBytes && lru.Count > 0 do
+                        let oldest = lru.First.Value
+                        lru.RemoveFirst()
+                        match entries.TryGetValue oldest with
+                        | true, (_, oldContent, _) ->
+                            entries.Remove oldest |> ignore
+                            totalBytes <- totalBytes - int64 oldContent.Length
+                        | false, _ -> ()
+                    let node = LinkedListNode<GitHash>(hash)
+                    lru.AddLast node
+                    entries.[hash] <- (t, content, node)
+                    totalBytes <- totalBytes + int64 content.Length
+
+    let private unpackSmallPackInto
+        (sourceRepo: Repo)
+        (targetRepo: Repo)
+        (counting: PackData.CountingStream)
+        (count: int) : Result<GitHash[], string> =
+        let entries = ResizeArray<int * SmallPendingEntry>(count)
+        for _ in 1 .. count do
+            let entryStart = counting.Count
+            let typeId, size = PackData.readObjHeaderFromStream counting
+            let entry =
+                match typeId with
+                | 1 | 2 | 3 | 4 ->
+                    SmallWhole(PackData.typeName typeId, PackData.inflateFromStream counting size)
+                | 6 ->
+                    let rel = PackData.readOfsBaseFromStream counting
+                    SmallOffsetDelta(entryStart - rel, PackData.inflateFromStream counting size)
+                | 7 ->
+                    let baseHash = Convert.ToHexString(PackData.readExact counting 20).ToLowerInvariant()
+                    SmallReferenceDelta(baseHash, PackData.inflateFromStream counting size)
+                | other -> failwithf "unsupported pack object type %d" other
+            entries.Add(entryStart, entry)
+
+        counting.StopHashing()
+        let trailer = PackData.readExact counting 20
+        let computed = counting.GetHashAndReset()
+        if not (CryptographicOperations.FixedTimeEquals(trailer, computed)) then
+            Error "pack trailer checksum mismatch"
+        else
+            let byOffset = Dictionary<int, GitHash>(count)
+            let resolvedInMem = Dictionary<GitHash, string * byte[]>(StringComparer.Ordinal)
+            use targetSession = new PackStore.ReadSession(targetRepo)
+            use sourceSession = new PackStore.ReadSession(sourceRepo)
+            let readBase hash =
+                match resolvedInMem.TryGetValue hash with
+                | true, value -> Some value
+                | false, _ ->
+                    match ReadObjects.readRawObjectWith targetSession targetRepo hash with
+                    | Ok value -> Some value
+                    | Error _ -> ReadObjects.readRawObjectWith sourceSession sourceRepo hash |> Result.toOption
+            let written = ResizeArray<GitHash>(count)
+            let mutable remaining = List.ofSeq entries
+            while not remaining.IsEmpty do
+                let deferred = ResizeArray<int * SmallPendingEntry>()
+                let mutable progress = false
+                for offset, entry in remaining do
+                    let result =
+                        match entry with
+                        | SmallWhole(t, content) -> Some(t, content)
+                        | SmallOffsetDelta(baseOffset, delta) ->
+                            match byOffset.TryGetValue baseOffset with
+                            | true, baseHash ->
+                                readBase baseHash |> Option.map (fun (t, content) -> t, PackData.applyDelta content delta)
+                            | _ -> None
+                        | SmallReferenceDelta(baseHash, delta) ->
+                            readBase baseHash |> Option.map (fun (t, content) -> t, PackData.applyDelta content delta)
+                    match result with
+                    | None -> deferred.Add(offset, entry)
+                    | Some (t, content) ->
+                        let hash =
+                            match ObjectWriter.writeRaw targetRepo t content with
+                            | Ok hash -> hash
+                            | Error error -> failwith error
+                        byOffset.[offset] <- hash
+                        if content.Length <= 8 * 1024 * 1024 then
+                            resolvedInMem.[hash] <- (t, content)
+                        written.Add hash
+                        progress <- true
+                if not progress then failwith "unresolved or cyclic delta bases"
+                remaining <- List.ofSeq deferred
+            Ok(written.ToArray())
+
+    let private indexPackStreamInto
+        (sourceRepo: Repo)
+        (targetRepo: Repo)
+        (counting: PackData.CountingStream)
+        (magic: byte[])
+        (versionBytes: byte[])
+        (cb: byte[])
+        (count: int) : Result<GitHash[], string> =
+        let packDir = Repository.getPackDir targetRepo
+        Directory.CreateDirectory packDir |> ignore
+        let token = Guid.NewGuid().ToString("N")
+        let tmpPackPath = Path.Combine(packDir, $"tmp-pack-{token}.pack")
+        let tmpIdxPath = Path.Combine(packDir, $"tmp-pack-{token}.idx.tmp")
+        let mutable completed = false
+        try
+            let packResult =
+                use packTmp = new FileStream(tmpPackPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536)
+                packTmp.Write(magic, 0, 4)
+                packTmp.Write(versionBytes, 0, 4)
+                packTmp.Write(cb, 0, 4)
+                counting.SetTee(Some packTmp)
+                try
+                    let objCache = ObjectCache(128 * 1024 * 1024)
+                    let introduced = ResizeArray<GitHash>(count)
+                    let idxEntries = ResizeArray<GitHash * int * uint32>(count)
+                    let resolvedByOffset = Dictionary<int, GitHash * string>(count)
+                    let resolvedByHash = Dictionary<GitHash, int * string>(count, StringComparer.Ordinal)
+                    let deferred = ResizeArray<PendingDelta>()
+                    let externalBases = Dictionary<GitHash, string * byte[]>(StringComparer.Ordinal)
+
+                    let rec readFromPackTmp (offset: int64) : string * byte[] =
+                        let intOff = int offset
+                        match resolvedByOffset.TryGetValue intOff with
+                        | true, (h, _) ->
+                            match objCache.TryGet h with
+                            | Some v -> v
+                            | None -> readUncached offset
+                        | false, _ -> readUncached offset
+                    and readUncached (offset: int64) : string * byte[] =
+                        packTmp.Flush()
+                        let savedPos = packTmp.Position
+                        try
+                            let t, c =
+                                PackData.readObjectAtStream packTmp offset
+                                    (fun bo -> Some (readFromPackTmp bo))
+                                    (fun bh ->
+                                        match objCache.TryGet bh with
+                                        | Some v -> Some v
+                                        | None ->
+                                            match resolvedByHash.TryGetValue bh with
+                                            | true, (bo, _) -> Some (readFromPackTmp (int64 bo))
+                                            | false, _ -> None)
+                            let h = Hashing.hashRaw t c
+                            objCache.Add(h, t, c)
+                            t, c
+                        finally
+                            if packTmp.Position <> savedPos then
+                                packTmp.Seek(savedPos, SeekOrigin.Begin) |> ignore
+
+                    let recordResolved (offset: int) (crc: uint32) (t: string) (content: byte[]) =
+                        let hash = Hashing.hashRaw t content
+                        objCache.Add(hash, t, content)
+                        resolvedByOffset.[offset] <- (hash, t)
+                        if not (resolvedByHash.ContainsKey hash) then
+                            resolvedByHash.[hash] <- (offset, t)
+                        introduced.Add hash
+                        idxEntries.Add((hash, offset, crc))
+
+                    for _ in 1 .. count do
+                        let entryStart = counting.Count
+                        counting.ResetEntryCrc()
+                        let typeId, size = PackData.readObjHeaderFromStream counting
+                        match typeId with
+                        | 1 | 2 | 3 | 4 ->
+                            let content = PackData.inflateFromStream counting size
+                            let crc = counting.EntryCrc
+                            recordResolved entryStart crc (PackData.typeName typeId) content
+                        | 6 ->
+                            let rel = PackData.readOfsBaseFromStream counting
+                            if rel <= 0 || rel > entryStart then failwith "Invalid ofs-delta base offset"
+                            let baseOffset = entryStart - rel
+                            let delta = PackData.inflateFromStream counting size
+                            let crc = counting.EntryCrc
+                            match resolvedByOffset.TryGetValue baseOffset with
+                            | true, (baseHash, _) ->
+                                let baseType, baseContent =
+                                    match objCache.TryGet baseHash with
+                                    | Some v -> v
+                                    | None -> readFromPackTmp (int64 baseOffset)
+                                let content = PackData.applyDelta baseContent delta
+                                recordResolved entryStart crc baseType content
+                            | false, _ ->
+                                deferred.Add {
+                                    Offset = entryStart
+                                    Crc = crc
+                                    BaseOffset = Some baseOffset
+                                    BaseHash = None
+                                    Delta = if delta.Length <= 1024 * 1024 then Some delta else None
+                                }
+                        | 7 ->
+                            let baseHash = Convert.ToHexString(PackData.readExact counting 20).ToLowerInvariant()
+                            let delta = PackData.inflateFromStream counting size
+                            let crc = counting.EntryCrc
+                            match objCache.TryGet baseHash with
+                            | Some (baseType, baseContent) ->
+                                let content = PackData.applyDelta baseContent delta
+                                recordResolved entryStart crc baseType content
+                            | None ->
+                                deferred.Add {
+                                    Offset = entryStart
+                                    Crc = crc
+                                    BaseOffset = None
+                                    BaseHash = Some baseHash
+                                    Delta = if delta.Length <= 1024 * 1024 then Some delta else None
+                                }
+                        | other -> failwithf "unsupported pack object type %d" other
+
+                    counting.StopHashing()
+                    let trailer = PackData.readExact counting 20
+                    counting.SetTee(None)
+                    packTmp.Flush()
+                    let computed = counting.GetHashAndReset()
+                    if not (CryptographicOperations.FixedTimeEquals(trailer, computed)) then
+                        Error "pack trailer checksum mismatch"
+                    else
+                        if deferred.Count > 0 then
+                            use sourceSession = new PackStore.ReadSession(sourceRepo)
+                            let resolveHash (bh: GitHash) : (string * byte[]) option =
+                                match objCache.TryGet bh with
+                                | Some v -> Some v
+                                | None ->
+                                    match resolvedByHash.TryGetValue bh with
+                                    | true, (bo, _) -> Some (readFromPackTmp (int64 bo))
+                                    | false, _ ->
+                                        match externalBases.TryGetValue bh with
+                                        | true, v -> Some v
+                                        | false, _ ->
+                                            match ReadObjects.readRawObjectWith sourceSession sourceRepo bh with
+                                            | Ok v ->
+                                                externalBases.[bh] <- v
+                                                Some v
+                                            | Error _ -> None
+                            let readDeltaBytes (entry: PendingDelta) =
+                                match entry.Delta with
+                                | Some d -> d
+                                | None ->
+                                    packTmp.Position <- int64 entry.Offset
+                                    let _, sz = PackData.readObjHeaderFromStream packTmp
+                                    match entry.BaseOffset, entry.BaseHash with
+                                    | Some _, _ -> PackData.readOfsBaseFromStream packTmp |> ignore
+                                    | None, Some _ -> PackData.readExact packTmp 20 |> ignore
+                                    | _ -> ()
+                                    PackData.inflateFromStream packTmp sz
+
+                            let mutable remaining = List.ofSeq deferred
+                            while not remaining.IsEmpty do
+                                let nextRemaining = ResizeArray<PendingDelta>()
+                                let mutable progress = false
+                                for item in remaining do
+                                    let resolved =
+                                        match item.BaseOffset, item.BaseHash with
+                                        | Some bo, _ ->
+                                            match resolvedByOffset.TryGetValue bo with
+                                            | true, (bh, _) ->
+                                                resolveHash bh |> Option.map (fun (bt, bc) -> bt, PackData.applyDelta bc (readDeltaBytes item))
+                                            | false, _ -> None
+                                        | None, Some bh ->
+                                            resolveHash bh |> Option.map (fun (bt, bc) -> bt, PackData.applyDelta bc (readDeltaBytes item))
+                                        | None, None -> None
+                                    match resolved with
+                                    | None -> nextRemaining.Add item
+                                    | Some (bt, content) ->
+                                        recordResolved item.Offset item.Crc bt content
+                                        progress <- true
+                                if not progress then failwith "unresolved or cyclic delta bases"
+                                remaining <- List.ofSeq nextRemaining
+
+                        // Fix thin packs by appending external base objects resolved from sourceRepo.
+                        let toAppend =
+                            externalBases
+                            |> Seq.choose (fun kv ->
+                                if resolvedByHash.ContainsKey kv.Key then None
+                                else Some (kv.Key, kv.Value))
+                            |> Seq.toArray
+
+                        let packSha =
+                            if toAppend.Length = 0 then
+                                trailer
+                            else
+                                packTmp.Seek(-20L, SeekOrigin.End) |> ignore
+                                let mutable totalObjects = count
+                                for extHash, (extType, extContent) in toAppend do
+                                    if packTmp.Position >= int64 Int32.MaxValue then
+                                        failwith "Pack offset overflow"
+                                    let entryStart = int packTmp.Position
+                                    use entryMs = new MemoryStream()
+                                    writeObjHeader entryMs (typeNum extType) extContent.Length
+                                    let compressed = Compression.compress extContent
+                                    entryMs.Write(compressed, 0, compressed.Length)
+                                    let entryBytes = entryMs.ToArray()
+                                    packTmp.Write(entryBytes, 0, entryBytes.Length)
+                                    let crc = Gc.crc32 entryBytes
+                                    idxEntries.Add((extHash, entryStart, crc))
+                                    totalObjects <- totalObjects + 1
+                                packTmp.SetLength(packTmp.Position)
+                                packTmp.Seek(8L, SeekOrigin.Begin) |> ignore
+                                packTmp.Write(be32 totalObjects, 0, 4)
+                                packTmp.Seek(0L, SeekOrigin.Begin) |> ignore
+                                use hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA1)
+                                let chunk = Array.zeroCreate<byte> 65536
+                                let mutable read = packTmp.Read(chunk, 0, chunk.Length)
+                                while read > 0 do
+                                    hasher.AppendData(chunk, 0, read)
+                                    read <- packTmp.Read(chunk, 0, chunk.Length)
+                                let newSha = hasher.GetHashAndReset()
+                                packTmp.Write(newSha, 0, 20)
+                                newSha
+
+                        let idxBytes = Gc.writeIdx (idxEntries.ToArray()) packSha
+                        File.WriteAllBytes(tmpIdxPath, idxBytes)
+                        packTmp.Flush()
+                        Ok (introduced.ToArray(), packSha)
+                finally
+                    counting.SetTee(None)
+
+            match packResult with
+            | Error err -> Error err
+            | Ok (introduced, packSha) ->
+                let packHex = Convert.ToHexString(packSha).ToLowerInvariant()
+                let finalPack = Path.Combine(packDir, $"pack-{packHex}.pack")
+                let finalIdx = Path.Combine(packDir, $"pack-{packHex}.idx")
+                if File.Exists finalPack && File.Exists finalIdx then
+                    File.Delete tmpPackPath
+                    File.Delete tmpIdxPath
+                else
+                    if File.Exists finalPack then File.Delete finalPack
+                    if File.Exists finalIdx then File.Delete finalIdx
+                    File.Move(tmpPackPath, finalPack, true)
+                    File.Move(tmpIdxPath, finalIdx, true)
+                completed <- true
+                Ok introduced
+        finally
+            if not completed then
+                try if File.Exists tmpPackPath then File.Delete tmpPackPath with _ -> ()
+                try if File.Exists tmpIdxPath then File.Delete tmpIdxPath with _ -> ()
 
     /// Stream-unpack a received packfile into `targetRepo`, resolving thin-pack
     /// bases from `sourceRepo`. The complete pack trailer is verified before
@@ -314,70 +671,10 @@ module PackWriter =
                     let cb = PackData.readExact counting 4
                     let count = (int cb.[0] <<< 24) ||| (int cb.[1] <<< 16) ||| (int cb.[2] <<< 8) ||| int cb.[3]
                     if count < 0 then failwith "invalid pack object count"
-                    let spoolDir = Path.Combine(Repository.getObjectsDir targetRepo, "tmp-unpack-" + Guid.NewGuid().ToString("N"))
-                    Directory.CreateDirectory spoolDir |> ignore
-                    use spool = { new IDisposable with member _.Dispose() = Directory.Delete(spoolDir, true) }
-                    let stage offset (content: byte[]) =
-                        let path = Path.Combine(spoolDir, string offset)
-                        File.WriteAllBytes(path, content)
-                        path
-                    let entries = ResizeArray<int * PendingEntry>()
-                    for _ in 1 .. count do
-                        let entryStart = counting.Count
-                        let typeId, size = PackData.readObjHeaderFromStream counting
-                        let entry =
-                            match typeId with
-                            | 1 | 2 | 3 | 4 ->
-                                Whole(PackData.typeName typeId, stage entryStart (PackData.inflateFromStream counting size))
-                            | 6 ->
-                                let rel = PackData.readOfsBaseFromStream counting
-                                OffsetDelta(entryStart - rel, stage entryStart (PackData.inflateFromStream counting size))
-                            | 7 ->
-                                let baseHash = Convert.ToHexString(PackData.readExact counting 20).ToLowerInvariant()
-                                ReferenceDelta(baseHash, stage entryStart (PackData.inflateFromStream counting size))
-                            | other -> failwithf "unsupported pack object type %d" other
-                        entries.Add(entryStart, entry)
-
-                    counting.StopHashing()
-                    let trailer = PackData.readExact counting 20
-                    let computed = counting.GetHashAndReset()
-                    if not (CryptographicOperations.FixedTimeEquals(trailer, computed)) then
-                        Error "pack trailer checksum mismatch"
+                    if count <= 64 then
+                        unpackSmallPackInto sourceRepo targetRepo counting count
                     else
-                        let byOffset = Dictionary<int, GitHash>()
-                        let readBase hash =
-                            match ReadObjects.readRawObject targetRepo hash with
-                            | Ok value -> Some value
-                            | Error _ -> ReadObjects.readRawObject sourceRepo hash |> Result.toOption
-                        let written = ResizeArray<GitHash>()
-                        let mutable remaining = List.ofSeq entries
-                        while not remaining.IsEmpty do
-                            let deferred = ResizeArray<int * PendingEntry>()
-                            let mutable progress = false
-                            for offset, entry in remaining do
-                                let result =
-                                    match entry with
-                                    | Whole(t, path) -> Some(t, File.ReadAllBytes path)
-                                    | OffsetDelta(baseOffset, path) ->
-                                        match byOffset.TryGetValue baseOffset with
-                                        | true, baseHash ->
-                                            readBase baseHash |> Option.map (fun (t, content) -> t, PackData.applyDelta content (File.ReadAllBytes path))
-                                        | _ -> None
-                                    | ReferenceDelta(baseHash, path) ->
-                                        readBase baseHash |> Option.map (fun (t, content) -> t, PackData.applyDelta content (File.ReadAllBytes path))
-                                match result with
-                                | None -> deferred.Add(offset, entry)
-                                | Some (t, content) ->
-                                    let hash =
-                                        match ObjectWriter.writeRaw targetRepo t content with
-                                        | Ok hash -> hash
-                                        | Error error -> failwith error
-                                    byOffset.[offset] <- hash
-                                    written.Add hash
-                                    progress <- true
-                            if not progress then failwith "unresolved or cyclic delta bases"
-                            remaining <- List.ofSeq deferred
-                        Ok(written.ToArray())
+                        indexPackStreamInto sourceRepo targetRepo counting magic versionBytes cb count
         with ex -> Error $"unpackPackStream failed: {ex.Message}"
 
     let unpackPackStream (repo: Repo) (counting: PackData.CountingStream) : Result<GitHash[], string> =
@@ -387,23 +684,47 @@ module PackWriter =
         use input = new MemoryStream(pack)
         use counting = new PackData.CountingStream(input)
         match unpackPackStreamInto repo repo counting with
-        | Ok _ when input.Position <> input.Length -> Error "trailing data after pack checksum"
+        | Ok _ when input.Position <> input.Length || counting.HasBufferedBytes ->
+            Error "trailing data after pack checksum"
         | result -> result
 
-    /// Atomically promote validated loose objects from a quarantine repository.
-    /// Existing destination objects are immutable and therefore left in place.
+    /// Atomically promote validated loose objects and indexed packs from a
+    /// quarantine repository. Existing destination objects/packs are immutable
+    /// and therefore left in place.
     let promoteLooseObjects (quarantine: Repo) (repo: Repo) (hashes: GitHash seq) : Result<unit, string> =
         try
+            let packedHashes = HashSet<GitHash>(StringComparer.Ordinal)
+            let qPackDir = Repository.getPackDir quarantine
+            if Directory.Exists qPackDir then
+                let rPackDir = Repository.getPackDir repo
+                Directory.CreateDirectory rPackDir |> ignore
+                let promoteFile source destination =
+                    if File.Exists destination then
+                        File.Delete source
+                    else
+                        try File.Move(source, destination, false)
+                        with :? IOException when File.Exists destination -> File.Delete source
+                for idxPath in Directory.GetFiles(qPackDir, "*.idx") do
+                    let idxFileName = Path.GetFileName idxPath
+                    let packName = Path.GetFileNameWithoutExtension idxFileName
+                    let qPackPath = Path.ChangeExtension(idxPath, ".pack")
+                    if File.Exists qPackPath then
+                        match PackParser.readPackIndex idxPath with
+                        | Ok idx -> for o in idx.Objects do packedHashes.Add o.Hash |> ignore
+                        | Error error -> failwithf "cannot read quarantine pack index %s: %s" idxPath error
+                        promoteFile qPackPath (Path.Combine(rPackDir, $"{packName}.pack"))
+                        promoteFile idxPath (Path.Combine(rPackDir, idxFileName))
             for hash in hashes |> Seq.distinct do
-                let source = Repository.getLooseObjectPath quarantine hash
-                let destination = Repository.getLooseObjectPath repo hash
-                if not (File.Exists source) then
-                    raise (FileNotFoundException($"Quarantine object is missing: {hash}", source))
-                if File.Exists destination then
-                    File.Delete source
-                else
-                    Directory.CreateDirectory(Path.GetDirectoryName destination) |> ignore
-                    try File.Move(source, destination, false)
-                    with :? IOException when File.Exists destination -> File.Delete source
+                if not (packedHashes.Contains hash) then
+                    let source = Repository.getLooseObjectPath quarantine hash
+                    let destination = Repository.getLooseObjectPath repo hash
+                    if not (File.Exists source) then
+                        raise (FileNotFoundException($"Quarantine object is missing: {hash}", source))
+                    if File.Exists destination then
+                        File.Delete source
+                    else
+                        Directory.CreateDirectory(Path.GetDirectoryName destination) |> ignore
+                        try File.Move(source, destination, false)
+                        with :? IOException when File.Exists destination -> File.Delete source
             Ok ()
         with ex -> Error $"Failed to promote quarantine objects: {ex.Message}"

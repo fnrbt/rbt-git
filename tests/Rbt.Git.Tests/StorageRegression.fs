@@ -176,5 +176,112 @@ let run () =
         Gc.repack repo |> value |> ignore
         check (git repo.GitDir ["cat-file"; "-p"; blob] = "same object") "Git cannot read repacked object"
         git repo.GitDir ["fsck"; "--full"; "--no-reflogs"] |> ignore
+
+        // Receive > 64 object pack containing OFS_DELTA, forward REF_DELTA, and thin REF_DELTA.
+        let largeRepo = Repository.initBare (Path.Combine(root, "large.git")) |> value
+        let extBaseContent = Encoding.ASCII.GetBytes "abc"
+        let extBaseHash = ObjectWriter.writeBlob largeRepo extBaseContent |> value
+        let zeroHash = String('0', 40)
+        let writePackObjHeader (s: Stream) (typeId: int) (sz: int) =
+            let mutable b = ((typeId <<< 4) &&& 0x70) ||| (sz &&& 0x0f)
+            let mutable remSz = sz >>> 4
+            if remSz > 0 then b <- b ||| 0x80
+            s.WriteByte(byte b)
+            while remSz > 0 do
+                let mutable c = remSz &&& 0x7f
+                remSz <- remSz >>> 7
+                if remSz > 0 then c <- c ||| 0x80
+                s.WriteByte(byte c)
+        let writeOfsRel (s: Stream) (rel: int) =
+            let mutable v = rel
+            let bytes = System.Collections.Generic.List<byte>()
+            bytes.Add(byte (v &&& 0x7f))
+            v <- v >>> 7
+            while v > 0 do
+                v <- v - 1
+                bytes.Add(byte ((v &&& 0x7f) ||| 0x80))
+                v <- v >>> 7
+            for idx = bytes.Count - 1 downto 0 do s.WriteByte bytes.[idx]
+
+        let fwdBaseContent = Encoding.ASCII.GetBytes "xyz"
+        let fwdBaseHash = Hashing.hashRaw "blob" fwdBaseContent
+        let thinDelta = [| 3uy; 4uy; 0x90uy; 3uy; 1uy; byte 'd' |]
+        let thinTargetHash = Hashing.hashRaw "blob" (Encoding.ASCII.GetBytes "abcd")
+        let fwdDelta = [| 3uy; 4uy; 0x90uy; 3uy; 1uy; byte 'w' |]
+        let fwdTargetHash = Hashing.hashRaw "blob" (Encoding.ASCII.GetBytes "xyzw")
+        let ofsBaseContent = Encoding.ASCII.GetBytes "mno"
+        let ofsTargetHash = Hashing.hashRaw "blob" (Encoding.ASCII.GetBytes "mnoz")
+        let ofsDelta = [| 3uy; 4uy; 0x90uy; 3uy; 1uy; byte 'z' |]
+
+        let extraBlobs =
+            [| for i in 0 .. 63 ->
+                let c = Encoding.ASCII.GetBytes(sprintf "bulk-blob-%03d" i)
+                sprintf "b%03d" i, Hashing.hashRaw "blob" c, c |]
+        let treeEntries =
+            [| yield! (extraBlobs |> Array.map (fun (n, h, _) -> { Mode = 0o100644; Path = n; Hash = h }))
+               yield { Mode = 0o100644; Path = "extd"; Hash = thinTargetHash }
+               yield { Mode = 0o100644; Path = "fwdd"; Hash = fwdTargetHash }
+               yield { Mode = 0o100644; Path = "ofsd"; Hash = ofsTargetHash } |]
+        let writeBytes (s: Stream) (bytes: byte[]) = s.Write(bytes, 0, bytes.Length)
+        use treeMs = new MemoryStream()
+        for e in treeEntries do
+            let modeStr = Convert.ToString(e.Mode, 8)
+            writeBytes treeMs (Encoding.ASCII.GetBytes $"{modeStr} {e.Path}\000")
+            writeBytes treeMs (Convert.FromHexString e.Hash)
+        let largeTreeContent = treeMs.ToArray()
+        let largeTreeHash = Hashing.hashRaw "tree" largeTreeContent
+        let commitText =
+            sprintf "tree %s\nauthor %s <%s> %d +0000\ncommitter %s <%s> %d +0000\n\nlarge indexed pack\n"
+                largeTreeHash signature.Name signature.Email 1L signature.Name signature.Email 1L
+        let largeCommitContent = Encoding.UTF8.GetBytes commitText
+        let largeCommitHash = Hashing.hashRaw "commit" largeCommitContent
+
+        let objectCount = extraBlobs.Length + 7 // ofsBase, ofsDelta, thinDelta, fwdDelta, fwdBase, tree, commit = 71 > 64
+        use largeBody = new MemoryStream()
+        largeBody.Write("PACK"B)
+        writeBytes largeBody [| 0uy; 0uy; 0uy; 2uy |]
+        writeBytes largeBody [| byte (objectCount >>> 24); byte (objectCount >>> 16); byte (objectCount >>> 8); byte objectCount |]
+        for _, _, c in extraBlobs do
+            writePackObjHeader largeBody 3 c.Length
+            writeBytes largeBody (Compression.compress c)
+        let ofsBaseOffset = int largeBody.Position
+        writePackObjHeader largeBody 3 ofsBaseContent.Length
+        writeBytes largeBody (Compression.compress ofsBaseContent)
+        let ofsDeltaOffset = int largeBody.Position
+        writePackObjHeader largeBody 6 ofsDelta.Length
+        writeOfsRel largeBody (ofsDeltaOffset - ofsBaseOffset)
+        writeBytes largeBody (Compression.compress ofsDelta)
+        writePackObjHeader largeBody 7 thinDelta.Length
+        writeBytes largeBody (Convert.FromHexString extBaseHash)
+        writeBytes largeBody (Compression.compress thinDelta)
+        writePackObjHeader largeBody 7 fwdDelta.Length
+        writeBytes largeBody (Convert.FromHexString fwdBaseHash)
+        writeBytes largeBody (Compression.compress fwdDelta)
+        writePackObjHeader largeBody 3 fwdBaseContent.Length
+        writeBytes largeBody (Compression.compress fwdBaseContent)
+        writePackObjHeader largeBody 2 largeTreeContent.Length
+        writeBytes largeBody (Compression.compress largeTreeContent)
+        writePackObjHeader largeBody 1 largeCommitContent.Length
+        writeBytes largeBody (Compression.compress largeCommitContent)
+
+        let rawLarge = largeBody.ToArray()
+        let largePack = Array.append rawLarge (System.Security.Cryptography.SHA1.HashData rawLarge)
+        use pushReq = new MemoryStream()
+        PktLine.writeStr pushReq $"{zeroHash} {largeCommitHash} refs/heads/large\000report-status\n"
+        PktLine.writeFlush pushReq
+        pushReq.Write(largePack, 0, largePack.Length)
+        pushReq.Position <- 0L
+        use pushResp = new MemoryStream()
+        SmartHttp.receivePackStream largeRepo pushReq pushResp
+        let pushRespStr = Encoding.UTF8.GetString(pushResp.ToArray())
+        check (pushRespStr.Contains "unpack ok\n" && pushRespStr.Contains "ok refs/heads/large\n") $"large receive-pack failed: {pushRespStr}"
+        let promotedPacks = Repository.packFilesExist largeRepo
+        check (promotedPacks.Length = 1) $"expected 1 promoted pack, got {promotedPacks.Length}"
+        check (Directory.GetFiles(Repository.getPackDir largeRepo, "tmp-*").Length = 0) "tmp files left in pack directory"
+        check (PackStore.tryRead largeRepo largeCommitHash |> Option.isSome) "promoted indexed pack unreadable via PackStore"
+        check (PackStore.tryRead largeRepo thinTargetHash |> Option.isSome) "thin REF_DELTA target unreadable via PackStore"
+        check (PackStore.tryRead largeRepo fwdTargetHash |> Option.isSome) "forward REF_DELTA target unreadable via PackStore"
+        check (PackStore.tryRead largeRepo ofsTargetHash |> Option.isSome) "OFS_DELTA target unreadable via PackStore"
+        git largeRepo.GitDir ["fsck"; "--full"; "--no-reflogs"] |> ignore
     finally
         if Directory.Exists root then Directory.Delete(root, true)
